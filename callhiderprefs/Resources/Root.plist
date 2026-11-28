@@ -2,6 +2,10 @@
     items = (
         {
             cell = PSGroupCell;
+            headerCellClass = CHHeaderCell;
+        },
+        {
+            cell = PSGroupCell;
             label = Behaviour;
             footerText = "Hidden callers still ring through at the system level (they can leave voicemail). Your phone just won't light up, show a banner, or make a sound \U2014 only the red icon appears.";
         },
