@@ -7,3 +7,4 @@ Maintainer: cobradarsh
 Author: cobradarsh
 Section: Tweaks
 Depends: mobilesubstrate, preferenceloader, firmware (>= 16.0)
+Icon: https://raw.githubusercontent.com/cobradarsh/CallHider/main/icon.png
