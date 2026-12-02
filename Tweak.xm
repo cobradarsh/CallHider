@@ -171,6 +171,7 @@ extern void AudioServicesPlaySystemSoundWithVibration(SystemSoundID inSystemSoun
 static BOOL gIsSpringBoard = NO;
 static BOOL gIsMessages = NO;             // loaded inside the Messages app (MobileSMS)
 static NSCache *gMsgHandleCache = nil;    // handle ID -> @(hidden), Messages app only
+static int gPrefsSource = 0;              // 0 = preferences API, 1..3 = which file fallback supplied the list
 static NSString *gProc = nil;
 static NSDictionary *gPrefs = nil;
 static NSSet<NSString *> *gRevealed;
@@ -268,16 +269,41 @@ static void CHReload(void) {
         if (v) d[k] = v;
     }
     gPrefs = [d copy];
-    // Outside SpringBoard (e.g. callservicesd) the prefs API may be sandboxed
-    // off; read the plist file directly so the hidden list is still available
-    // where the ring is actually produced.
+    // Outside SpringBoard the prefs API may be sandboxed off (the Messages app);
+    // read the plist file directly so the hidden list is still available there.
+    // On roothide the file is NOT at /var/mobile/Library/Preferences: tweak
+    // preferences live inside the jailbreak root, so try that location first.
+    gPrefsSource = 0;
     if (!gIsSpringBoard && [gPrefs[kCHHiddenContacts] count] == 0) {
-        NSDictionary *file = [NSDictionary dictionaryWithContentsOfFile:
-            @"/var/mobile/Library/Preferences/com.cobradarsh.callhider.plist"];
-        if ([file isKindOfClass:[NSDictionary class]] && [file[kCHHiddenContacts] isKindOfClass:[NSArray class]]) {
-            NSMutableDictionary *m = [gPrefs mutableCopy];
-            [m addEntriesFromDictionary:file];
-            gPrefs = [m copy];
+        NSString *rel = @"/var/mobile/Library/Preferences/com.cobradarsh.callhider.plist";
+        NSMutableArray<NSString *> *paths = [NSMutableArray array];
+        @try {
+            // 1) libroothide's own resolver, when it is loaded in this process
+            const char *(*jb)(const char *) = (const char *(*)(const char *))dlsym(RTLD_DEFAULT, "jbroot");
+            const char *r = jb ? jb(rel.UTF8String) : NULL;
+            [paths addObject:(r ? @(r) : @"")];
+            // 2) derive the jailbreak root from where this dylib was loaded from
+            Dl_info info; NSString *me = (dladdr((const void *)&CHDiag, &info) && info.dli_fname) ? @(info.dli_fname) : nil;
+            NSRange jr = me ? [me rangeOfString:@"/.jbroot-"] : NSMakeRange(NSNotFound, 0);
+            NSString *derived = @"";
+            if (jr.location != NSNotFound) {
+                NSRange slash = [me rangeOfString:@"/" options:0 range:NSMakeRange(NSMaxRange(jr), me.length - NSMaxRange(jr))];
+                if (slash.location != NSNotFound) derived = [[me substringToIndex:slash.location] stringByAppendingString:rel];
+            }
+            [paths addObject:derived];
+        } @catch (__unused NSException *e) {}
+        while (paths.count < 2) [paths addObject:@""];
+        [paths addObject:rel];                                   // 3) the classic location (rootful / rootless)
+        for (NSUInteger i = 0; i < paths.count; i++) {
+            if (paths[i].length == 0) continue;
+            NSDictionary *file = [NSDictionary dictionaryWithContentsOfFile:paths[i]];
+            if ([file isKindOfClass:[NSDictionary class]] && [file[kCHHiddenContacts] isKindOfClass:[NSArray class]]) {
+                NSMutableDictionary *m = [gPrefs mutableCopy];
+                [m addEntriesFromDictionary:file];
+                gPrefs = [m copy];
+                gPrefsSource = (int)i + 1;
+                break;
+            }
         }
     }
     [gMsgHandleCache removeAllObjects];
@@ -777,23 +803,49 @@ static BOOL CHConversationHidden(id conv) {
     } @catch (__unused NSException *e) { return NO; }
 }
 
+// --- Messages -> SpringBoard report ------------------------------------------
+// The Messages app cannot write our diagnostics file from its sandbox, so it
+// publishes a status word that SpringBoard logs. Bits: 0 = loaded, 1..3 = where
+// the hidden list came from (0 = preferences API, 1..3 = file fallback),
+// 8..23 = hidden contacts it can see, 24..39 = conversations it is hiding,
+// 40..55 = conversations in the list it filtered.
+#define kCHMsgReportNotify "com.cobradarsh.callhider/msgreport"
+static void CHMsgReportPublish(NSUInteger hiding, NSUInteger listed) {
+    if (!gIsMessages) return;
+    static int token = -1;
+    if (token == -1 && notify_register_check(kCHMsgReportNotify, &token) != NOTIFY_STATUS_OK) return;
+    uint64_t s = 1ULL | ((uint64_t)(gPrefsSource & 7) << 1)
+               | ((uint64_t)MIN([gPrefs[kCHHiddenContacts] count], (NSUInteger)0xffff) << 8)
+               | ((uint64_t)MIN(hiding, (NSUInteger)0xffff) << 24)
+               | ((uint64_t)MIN(listed, (NSUInteger)0xffff) << 40);
+    notify_set_state(token, s);
+    notify_post(kCHMsgReportNotify);
+}
+
 // Returns the list without hidden contacts' conversations (the same object when
 // there is nothing to remove).
 static id CHFilterConversations(id list) {
     @try {
-        if (!CHEnabled() || !CHHideMessages() || ![list isKindOfClass:[NSArray class]]) return list;
-        if ([gPrefs[kCHHiddenContacts] count] == 0 || [(NSArray *)list count] == 0) return list;
-        NSMutableArray *keep = nil; NSUInteger i = 0;
-        for (id conv in (NSArray *)list) {
-            if (CHConversationHidden(conv)) {
-                if (!keep) keep = [[(NSArray *)list subarrayWithRange:NSMakeRange(0, i)] mutableCopy];
-            } else if (keep) [keep addObject:conv];
-            i++;
+        if (![list isKindOfClass:[NSArray class]]) return list;
+        NSUInteger total = [(NSArray *)list count];
+        NSMutableArray *keep = nil;
+        if (CHEnabled() && CHHideMessages() && [gPrefs[kCHHiddenContacts] count] > 0) {
+            NSUInteger i = 0;
+            for (id conv in (NSArray *)list) {
+                if (CHConversationHidden(conv)) {
+                    if (!keep) keep = [[(NSArray *)list subarrayWithRange:NSMakeRange(0, i)] mutableCopy];
+                } else if (keep) [keep addObject:conv];
+                i++;
+            }
         }
-        if (!keep) return list;
-        static NSUInteger lastHidden = 0; NSUInteger nHidden = [(NSArray *)list count] - keep.count;
-        if (nHidden != lastHidden) { lastHidden = nHidden; CHDiag(@"Messages: hiding %lu conversation(s)", (unsigned long)nHidden); }
-        return keep;
+        NSUInteger nHidden = keep ? total - keep.count : 0;
+        static NSUInteger lastHidden = NSNotFound, lastTotal = NSNotFound;
+        if (total > 0 && (nHidden != lastHidden || (lastTotal == NSNotFound))) {   // report changes, not every call
+            lastHidden = nHidden; lastTotal = total;
+            CHDiag(@"Messages: hiding %lu of %lu conversation(s)", (unsigned long)nHidden, (unsigned long)total);
+            CHMsgReportPublish(nHidden, total);
+        }
+        return keep ?: list;
     } @catch (__unused NSException *e) { return list; }
 }
 
@@ -1158,14 +1210,15 @@ static void CHResetInCallServiceWhenIdle(void) {
             gMsgHandleCache = [[NSCache alloc] init];
             CHReload();
             %init(MessagesGroup);
-            int tm; notify_register_dispatch(kCHReloadNotify, &tm, dispatch_get_main_queue(), ^(int t){ CHReload(); });
-            CHDiag(@"CallHider v1.8.0 loaded in Messages (hidden contacts=%lu, hideMessages=%d)",
-                   (unsigned long)[gPrefs[kCHHiddenContacts] count], CHHideMessages());
+            int tm; notify_register_dispatch(kCHReloadNotify, &tm, dispatch_get_main_queue(), ^(int t){ CHReload(); CHMsgReportPublish(0, 0); });
+            CHDiag(@"CallHider v1.8.1 loaded in Messages (hidden contacts=%lu, hideMessages=%d, source=%d)",
+                   (unsigned long)[gPrefs[kCHHiddenContacts] count], CHHideMessages(), gPrefsSource);
+            CHMsgReportPublish(0, 0);
             return;
         }
         CHReload();
         if (!gIsSpringBoard) { gReport |= 1ULL; CHReportPublish(); }   // "loaded" bit for the report
-        CHDiag(@"CallHider v1.8.0 loaded in %@ (springboard=%d, missed=%ld)", gProc, gIsSpringBoard, (long)gMissedCount);
+        CHDiag(@"CallHider v1.8.1 loaded in %@ (springboard=%d, missed=%ld)", gProc, gIsSpringBoard, (long)gMissedCount);
 
         %init(_ungrouped);
         if (gIsSpringBoard) %init(SpringBoardGroup);
@@ -1180,6 +1233,12 @@ static void CHResetInCallServiceWhenIdle(void) {
 
         int t1; notify_register_dispatch(kCHReloadNotify, &t1, dispatch_get_main_queue(), ^(int t){ CHReload(); CHUpdateIcon(nil); });
         if (gIsSpringBoard) {
+            // log what the Messages app reports (it cannot write the log itself)
+            int tr; notify_register_dispatch(kCHMsgReportNotify, &tr, dispatch_get_main_queue(), ^(int t){
+                uint64_t st = 0; notify_get_state(t, &st);
+                CHDiag(@"Messages report: loaded=%llu listSource=%llu hiddenContacts=%llu hidingConversations=%llu ofListed=%llu",
+                       st & 1ULL, (st >> 1) & 7ULL, (st >> 8) & 0xffffULL, (st >> 24) & 0xffffULL, (st >> 40) & 0xffffULL);
+            });
             // restore persistent indicator after SpringBoard launch
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(3*NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ CHUpdateIcon(nil); });
 
