@@ -172,6 +172,7 @@ static BOOL gIsSpringBoard = NO;
 static BOOL gIsMessages = NO;             // loaded inside the Messages app (MobileSMS)
 static NSCache *gMsgHandleCache = nil;    // handle ID -> @(hidden), Messages app only
 static int gPrefsSource = 0;              // 0 = preferences API, 1..3 = which file fallback supplied the list
+static NSUInteger gMsgReportedMax = NSNotFound;   // most hidden conversations reported since the last (re)load
 static NSString *gProc = nil;
 static NSDictionary *gPrefs = nil;
 static NSSet<NSString *> *gRevealed;
@@ -307,6 +308,7 @@ static void CHReload(void) {
         }
     }
     [gMsgHandleCache removeAllObjects];
+    gMsgReportedMax = NSNotFound;
     if (!gIsSpringBoard && !gIsMessages) {      // the report channel belongs to callservicesd
         gReport = (gReport & ~0xffff00ULL) | ((uint64_t)MIN([gPrefs[kCHHiddenContacts] count], (NSUInteger)0xffff) << 8);
         CHReportPublish();
@@ -839,9 +841,11 @@ static id CHFilterConversations(id list) {
             }
         }
         NSUInteger nHidden = keep ? total - keep.count : 0;
-        static NSUInteger lastHidden = NSNotFound, lastTotal = NSNotFound;
-        if (total > 0 && (nHidden != lastHidden || (lastTotal == NSNotFound))) {   // report changes, not every call
-            lastHidden = nHidden; lastTotal = total;
+        // Several list views pass through here with different counts (the full
+        // list, an already-filtered one, the pinned row), so "report on change"
+        // fired on every rebuild. Report the first result and new maximums only.
+        if (total > 0 && (gMsgReportedMax == NSNotFound || nHidden > gMsgReportedMax)) {
+            gMsgReportedMax = nHidden;
             CHDiag(@"Messages: hiding %lu of %lu conversation(s)", (unsigned long)nHidden, (unsigned long)total);
             CHMsgReportPublish(nHidden, total);
         }
@@ -1211,14 +1215,14 @@ static void CHResetInCallServiceWhenIdle(void) {
             CHReload();
             %init(MessagesGroup);
             int tm; notify_register_dispatch(kCHReloadNotify, &tm, dispatch_get_main_queue(), ^(int t){ CHReload(); CHMsgReportPublish(0, 0); });
-            CHDiag(@"CallHider v1.8.1 loaded in Messages (hidden contacts=%lu, hideMessages=%d, source=%d)",
+            CHDiag(@"CallHider v1.8.2 loaded in Messages (hidden contacts=%lu, hideMessages=%d, source=%d)",
                    (unsigned long)[gPrefs[kCHHiddenContacts] count], CHHideMessages(), gPrefsSource);
             CHMsgReportPublish(0, 0);
             return;
         }
         CHReload();
         if (!gIsSpringBoard) { gReport |= 1ULL; CHReportPublish(); }   // "loaded" bit for the report
-        CHDiag(@"CallHider v1.8.1 loaded in %@ (springboard=%d, missed=%ld)", gProc, gIsSpringBoard, (long)gMissedCount);
+        CHDiag(@"CallHider v1.8.2 loaded in %@ (springboard=%d, missed=%ld)", gProc, gIsSpringBoard, (long)gMissedCount);
 
         %init(_ungrouped);
         if (gIsSpringBoard) %init(SpringBoardGroup);
