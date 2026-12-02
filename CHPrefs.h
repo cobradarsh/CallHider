@@ -28,6 +28,7 @@
 #define kCHIconSize         @"iconSize"         // CGFloat diameter (default 30)
 #define kCHMissedCount      @"missedCount"      // unseen missed hidden calls (persisted)
 #define kCHHideFromRecents  @"hideFromRecents"  // keep hidden calls out of Phone Recents (default YES)
+#define kCHHideMessages     @"hideMessages"     // hide their Messages conversations + notifications (default YES)
 
 // Hidden-call log shown in Settings: array of { name, number, date(epoch) }, oldest first.
 #define kCHCallLog          @"callLog"

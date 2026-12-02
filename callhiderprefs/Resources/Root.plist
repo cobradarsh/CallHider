@@ -59,6 +59,14 @@
         },
         {
             cell = PSSwitchCell;
+            label = "Hide their messages too";
+            key = hideMessages;
+            default = 1;
+            defaults = com.cobradarsh.callhider;
+            PostNotification = "com.cobradarsh.callhider/reload";
+        },
+        {
+            cell = PSSwitchCell;
             label = "Tap red icon to answer";
             key = tapToAnswer;
             default = 0;

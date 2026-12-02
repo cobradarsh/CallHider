@@ -132,6 +132,17 @@ extern void AudioServicesPlaySystemSoundWithVibration(SystemSoundID inSystemSoun
 @end
 @interface BBCommunicationContext : NSObject
 @property (nonatomic, readonly, copy) BBContact *sender;
+@property (nonatomic, readonly) unsigned long long recipientCount;
+@end
+
+// Messages app (ChatKit / IMCore): the conversation list and who is in each one.
+@interface IMHandle : NSObject
+- (NSString *)ID;                 // "+15551234567" or an email address
+- (id)cnContact;                  // CNContact, may be nil
+@end
+@interface CKConversation : NSObject
+@property (nonatomic, readonly) NSArray *handles;
+@property (getter=isGroupConversation, nonatomic, readonly) BOOL groupConversation;
 @end
 @interface BBBulletinRequest : NSObject
 @property (nonatomic, copy) NSString *sectionID;
@@ -158,6 +169,8 @@ extern void AudioServicesPlaySystemSoundWithVibration(SystemSoundID inSystemSoun
 #pragma mark - State
 
 static BOOL gIsSpringBoard = NO;
+static BOOL gIsMessages = NO;             // loaded inside the Messages app (MobileSMS)
+static NSCache *gMsgHandleCache = nil;    // handle ID -> @(hidden), Messages app only
 static NSString *gProc = nil;
 static NSDictionary *gPrefs = nil;
 static NSSet<NSString *> *gRevealed;
@@ -212,6 +225,7 @@ static CGFloat CHFloat(NSString *k, CGFloat d) { id v = gPrefs[k]; return (v==ni
 #define CHSuppressUI()     CHBool(kCHSuppressUI, YES)
 #define CHTapToAnswer()    CHBool(kCHTapToAnswer, NO)
 #define CHHideMissed()     CHBool(kCHHideMissedNotif, YES)
+#define CHHideMessages()   CHBool(kCHHideMessages, YES)
 
 static void CHPersistMissed(void) {
     CFPreferencesSetValue((__bridge CFStringRef)kCHMissedCount, (__bridge CFNumberRef)@(gMissedCount),
@@ -246,7 +260,7 @@ static void CHReportLogFromSpringBoard(void) {
 static void CHReload(void) {
     CFPreferencesAppSynchronize((__bridge CFStringRef)kCHAppID);
     NSArray *keys = @[kCHEnabled, kCHSilenceRinger, kCHSuppressWake, kCHSuppressUI, kCHTapToAnswer,
-                      kCHHideMissedNotif, kCHHideFromRecents, kCHIconX, kCHIconY, kCHIconSize,
+                      kCHHideMissedNotif, kCHHideFromRecents, kCHHideMessages, kCHIconX, kCHIconY, kCHIconSize,
                       kCHMissedCount, kCHHiddenContacts];
     NSMutableDictionary *d = [NSMutableDictionary dictionary];
     for (NSString *k in keys) {
@@ -266,7 +280,8 @@ static void CHReload(void) {
             gPrefs = [m copy];
         }
     }
-    if (!gIsSpringBoard) {
+    [gMsgHandleCache removeAllObjects];
+    if (!gIsSpringBoard && !gIsMessages) {      // the report channel belongs to callservicesd
         gReport = (gReport & ~0xffff00ULL) | ((uint64_t)MIN([gPrefs[kCHHiddenContacts] count], (NSUInteger)0xffff) << 8);
         CHReportPublish();
     }
@@ -276,6 +291,15 @@ static void CHReload(void) {
 
 #pragma mark - Matching
 
+// Two normalized numbers are the same caller if one is a suffix of the other,
+// but only for real phone numbers. Short numbers (SMS short codes such as "55")
+// must match exactly, or they would "match" every number that ends in them.
+static BOOL CHNumEq(NSString *a, NSString *b) {
+    if (!a.length || !b.length) return NO;
+    if (a.length >= 7 && b.length >= 7) return [a hasSuffix:b] || [b hasSuffix:a];
+    return [a isEqualToString:b];
+}
+
 static BOOL CHMatchNumbersOrId(NSString *cid, NSString *num) {
     NSArray *hidden = gPrefs[kCHHiddenContacts];
     if (![hidden isKindOfClass:[NSArray class]]) return NO;
@@ -284,7 +308,7 @@ static BOOL CHMatchNumbersOrId(NSString *cid, NSString *num) {
         NSString *eid = e[kCHEntryID];
         if (cid.length && [eid isKindOfClass:[NSString class]] && [eid isEqualToString:cid]) return YES;
         if (num.length) for (NSString *n in e[kCHEntryNumbers])
-            if ([n isKindOfClass:[NSString class]] && n.length && ([num hasSuffix:n] || [n hasSuffix:num])) return YES;
+            if ([n isKindOfClass:[NSString class]] && n.length && CHNumEq(num, n)) return YES;
     }
     return NO;
 }
@@ -316,7 +340,7 @@ static BOOL CHTextMatchesHidden(NSString *text) {
         if ([name isKindOfClass:[NSString class]] && name.length &&
             [text rangeOfString:name options:NSCaseInsensitiveSearch].location != NSNotFound) return YES;
         if (numInText.length) for (NSString *n in e[kCHEntryNumbers])
-            if ([n isKindOfClass:[NSString class]] && n.length && ([numInText hasSuffix:n] || [n hasSuffix:numInText])) return YES;
+            if ([n isKindOfClass:[NSString class]] && n.length && CHNumEq(numInText, n)) return YES;
     }
     return NO;
 }
@@ -657,13 +681,120 @@ static void CHPurgeFromRecents(NSString *number) {
             for (CHRecentCall *rc in recent) {
                 if (![rc respondsToSelector:@selector(callerId)]) continue;
                 NSString *num = CHNormalizeNumber(rc.callerId);
-                if (!num.length || !([num hasSuffix:want] || [want hasSuffix:num])) continue;
+                if (!CHNumEq(num, want)) continue;
                 if (rc.date && [rc.date compare:since] == NSOrderedAscending) continue;   // only the recent one(s)
                 [mgr deleteCall:rc]; n++;
             }
             CHDiag(@"purged %d Recents entr%@ for hidden caller", n, n == 1 ? @"y" : @"ies");
         } @catch (__unused NSException *e) { CHDiag(@"EXCEPTION purging Recents (caught)"); }
     });
+}
+
+#pragma mark - Notifications (calls + messages)
+
+// A title that IS a hidden contact: their saved name exactly, or their number.
+// (Deliberately not a substring match: a message from someone else that merely
+// mentions the name must not be dropped.)
+static BOOL CHTitleIsHidden(NSString *title) {
+    if (![title isKindOfClass:[NSString class]] || title.length == 0) return NO;
+    NSString *t = [title stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSString *num = CHNormalizeNumber(t);
+    NSArray *hidden = gPrefs[kCHHiddenContacts];
+    if (![hidden isKindOfClass:[NSArray class]]) return NO;
+    for (NSDictionary *e in hidden) {
+        if (![e isKindOfClass:[NSDictionary class]]) continue;
+        NSString *name = e[kCHEntryName];
+        if ([name isKindOfClass:[NSString class]] && name.length && [t caseInsensitiveCompare:name] == NSOrderedSame) return YES;
+        if (num.length >= 7) for (NSString *n in e[kCHEntryNumbers])
+            if ([n isKindOfClass:[NSString class]] && CHNumEq(num, n)) return YES;
+    }
+    return NO;
+}
+
+// Should this bulletin (BBBulletin or BBBulletinRequest) never reach the lock
+// screen / Notification Centre / banners?
+static BOOL CHShouldDropBulletin(id b) {
+    @try {
+        if (!CHEnabled() || ![b respondsToSelector:@selector(sectionID)]) return NO;
+        BBBulletinRequest *req = (BBBulletinRequest *)b;
+        NSString *sec = req.sectionID ?: @"";
+        BOOL callSection = ([sec rangeOfString:@"mobilephone"].location != NSNotFound ||
+                            [sec rangeOfString:@"facetime"].location   != NSNotFound ||
+                            [sec rangeOfString:@"InCall"].location      != NSNotFound);
+        BOOL msgSection  = ([sec rangeOfString:@"MobileSMS"].location != NSNotFound);
+        if (!(callSection && CHHideMissed()) && !(msgSection && CHHideMessages())) return NO;
+
+        BBCommunicationContext *ctx = [req respondsToSelector:@selector(communicationContext)] ? req.communicationContext : nil;
+        BBContact *sender = [ctx respondsToSelector:@selector(sender)] ? ctx.sender : nil;
+        BOOL senderHit = NO;
+        if (sender) {
+            NSString *cid = [sender respondsToSelector:@selector(cnContactIdentifier)] ? sender.cnContactIdentifier : nil;
+            NSString *num = [sender respondsToSelector:@selector(handle)] ? CHNormalizeNumber(sender.handle) : nil;
+            senderHit = CHMatchNumbersOrId(cid, num);
+        }
+        if (callSection && CHHideMissed()) {
+            if (senderHit || CHTextMatchesHidden(req.title) || CHTextMatchesHidden(req.subtitle) || CHTextMatchesHidden(req.message)) {
+                CHDiag(@"dropped call bulletin sec=%@ title=%@", sec, req.title ?: @"(nil)");
+                return YES;
+            }
+            return NO;
+        }
+        // Messages: one-to-one conversations only (a group chat stays visible, so
+        // its notifications stay too). Never match on the message body.
+        BOOL group = [ctx respondsToSelector:@selector(recipientCount)] && ctx.recipientCount > 1;
+        if (!group && (senderHit || CHTitleIsHidden(req.title))) {
+            CHDiag(@"dropped message bulletin from hidden sender (title=%@)", req.title ?: @"(nil)");
+            return YES;
+        }
+    } @catch (__unused NSException *e) { CHDiag(@"EXCEPTION in bulletin filter (caught)"); }
+    return NO;
+}
+
+#pragma mark - Messages app conversation list
+
+// Is this (one-to-one) conversation with a hidden contact?
+static BOOL CHConversationHidden(id conv) {
+    @try {
+        if (![conv respondsToSelector:@selector(handles)]) return NO;
+        if ([conv respondsToSelector:@selector(isGroupConversation)] && [(CKConversation *)conv isGroupConversation]) return NO;
+        NSArray *handles = [(CKConversation *)conv handles];
+        if (![handles isKindOfClass:[NSArray class]] || handles.count != 1) return NO;
+        IMHandle *h = handles.firstObject;
+        NSString *hid = [h respondsToSelector:@selector(ID)] ? [h ID] : nil;
+        if (![hid isKindOfClass:[NSString class]] || hid.length == 0) return NO;
+        NSNumber *cached = [gMsgHandleCache objectForKey:hid];
+        if (cached) return cached.boolValue;
+        BOOL hidden = NO;
+        if ([hid rangeOfString:@"@"].location == NSNotFound) {
+            hidden = CHMatchNumbersOrId(nil, CHNormalizeNumber(hid));          // phone number
+        } else if ([h respondsToSelector:@selector(cnContact)]) {             // iMessage email: match the contact
+            id contact = [h cnContact];
+            NSString *cid = [contact respondsToSelector:@selector(identifier)] ? [contact identifier] : nil;
+            hidden = cid.length ? CHMatchNumbersOrId(cid, nil) : NO;
+        }
+        [gMsgHandleCache setObject:@(hidden) forKey:hid];
+        return hidden;
+    } @catch (__unused NSException *e) { return NO; }
+}
+
+// Returns the list without hidden contacts' conversations (the same object when
+// there is nothing to remove).
+static id CHFilterConversations(id list) {
+    @try {
+        if (!CHEnabled() || !CHHideMessages() || ![list isKindOfClass:[NSArray class]]) return list;
+        if ([gPrefs[kCHHiddenContacts] count] == 0 || [(NSArray *)list count] == 0) return list;
+        NSMutableArray *keep = nil; NSUInteger i = 0;
+        for (id conv in (NSArray *)list) {
+            if (CHConversationHidden(conv)) {
+                if (!keep) keep = [[(NSArray *)list subarrayWithRange:NSMakeRange(0, i)] mutableCopy];
+            } else if (keep) [keep addObject:conv];
+            i++;
+        }
+        if (!keep) return list;
+        static NSUInteger lastHidden = 0; NSUInteger nHidden = [(NSArray *)list count] - keep.count;
+        if (nHidden != lastHidden) { lastHidden = nHidden; CHDiag(@"Messages: hiding %lu conversation(s)", (unsigned long)nHidden); }
+        return keep;
+    } @catch (__unused NSException *e) { return list; }
 }
 
 #pragma mark - Hooks
@@ -750,26 +881,14 @@ static void CHResetInCallServiceWhenIdle(void) {
 %end
 
 %hook BBServer
+// Two entry points: requests from in-process data providers, and finished
+// bulletins from the UserNotifications path (which is how Messages posts).
 - (void)publishBulletinRequest:(BBBulletinRequest *)req destinations:(unsigned long long)dest {
-    @try {
-        if (CHEnabled() && CHHideMissed() && [req isKindOfClass:objc_getClass("BBBulletinRequest")]) {
-            NSString *sec = req.sectionID ?: @"";
-            BOOL callSection = ([sec rangeOfString:@"mobilephone"].location != NSNotFound ||
-                                [sec rangeOfString:@"facetime"].location   != NSNotFound ||
-                                [sec rangeOfString:@"InCall"].location      != NSNotFound);
-            if (callSection) {
-                BOOL hit = NO;
-                BBContact *sender = req.communicationContext.sender;
-                if (sender) {
-                    NSString *cid = [sender respondsToSelector:@selector(cnContactIdentifier)] ? sender.cnContactIdentifier : nil;
-                    NSString *num = [sender respondsToSelector:@selector(handle)] ? CHNormalizeNumber(sender.handle) : nil;
-                    if (CHMatchNumbersOrId(cid, num)) hit = YES;
-                }
-                if (!hit && (CHTextMatchesHidden(req.title) || CHTextMatchesHidden(req.subtitle) || CHTextMatchesHidden(req.message))) hit = YES;
-                if (hit) { CHDiag(@"dropped call bulletin sec=%@ title=%@", sec, req.title ?: @"(nil)"); return; }
-            }
-        }
-    } @catch (__unused NSException *e) { CHDiag(@"EXCEPTION in BBServer hook (caught)"); }
+    if (CHShouldDropBulletin(req)) return;
+    %orig;
+}
+- (void)publishBulletin:(id)bulletin destinations:(unsigned long long)dest {
+    if (CHShouldDropBulletin(bulletin)) return;
     %orig;
 }
 %end
@@ -1014,16 +1133,39 @@ static void CHResetInCallServiceWhenIdle(void) {
 }
 %end
 
+// Messages app: hidden contacts' one-to-one conversations never appear in the
+// list (all filters and the pinned row). Nothing is deleted: turn the switch
+// off, or remove the contact, and they are back.
+%group MessagesGroup
+%hook CKConversationList
+- (id)conversations                                        { return CHFilterConversations(%orig); }
+- (id)conversationsForFilterMode:(unsigned long long)mode  { return CHFilterConversations(%orig); }
+- (id)pinnedConversations                                  { return CHFilterConversations(%orig); }
+%end
+%end
+
 #pragma mark - Init
 
 %ctor {
     @autoreleasepool {
         gProc = NSProcessInfo.processInfo.processName;
         gIsSpringBoard = [gProc isEqualToString:@"SpringBoard"];
+        gIsMessages = [NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.apple.MobileSMS"];
         gRevealed = [NSSet set];
+        if (gIsMessages) {
+            // Messages app: only the conversation-list filter lives here, none of
+            // the call hooks, and no callservicesd report.
+            gMsgHandleCache = [[NSCache alloc] init];
+            CHReload();
+            %init(MessagesGroup);
+            int tm; notify_register_dispatch(kCHReloadNotify, &tm, dispatch_get_main_queue(), ^(int t){ CHReload(); });
+            CHDiag(@"CallHider v1.8.0 loaded in Messages (hidden contacts=%lu, hideMessages=%d)",
+                   (unsigned long)[gPrefs[kCHHiddenContacts] count], CHHideMessages());
+            return;
+        }
         CHReload();
         if (!gIsSpringBoard) { gReport |= 1ULL; CHReportPublish(); }   // "loaded" bit for the report
-        CHDiag(@"CallHider v1.7.6 loaded in %@ (springboard=%d, missed=%ld)", gProc, gIsSpringBoard, (long)gMissedCount);
+        CHDiag(@"CallHider v1.8.0 loaded in %@ (springboard=%d, missed=%ld)", gProc, gIsSpringBoard, (long)gMissedCount);
 
         %init(_ungrouped);
         if (gIsSpringBoard) %init(SpringBoardGroup);
