@@ -150,6 +150,7 @@ extern void AudioServicesPlaySystemSoundWithVibration(SystemSoundID inSystemSoun
 @property (nonatomic, copy) NSString *subtitle;
 @property (nonatomic, copy) NSString *message;
 @property (nonatomic, retain) BBCommunicationContext *communicationContext;
+@property (nonatomic, copy) NSString *threadID;
 @end
 
 // CallHistory (the Phone app's Recents). callservicesd writes entries via
@@ -741,7 +742,7 @@ static BOOL CHTitleIsHidden(NSString *title) {
 
 // Should this bulletin (BBBulletin or BBBulletinRequest) never reach the lock
 // screen / Notification Centre / banners?
-static BOOL CHShouldDropBulletin(id b) {
+static BOOL CHShouldDropBulletin(id b, const char *via) {
     @try {
         if (!CHEnabled() || ![b respondsToSelector:@selector(sectionID)]) return NO;
         BBBulletinRequest *req = (BBBulletinRequest *)b;
@@ -754,10 +755,11 @@ static BOOL CHShouldDropBulletin(id b) {
 
         BBCommunicationContext *ctx = [req respondsToSelector:@selector(communicationContext)] ? req.communicationContext : nil;
         BBContact *sender = [ctx respondsToSelector:@selector(sender)] ? ctx.sender : nil;
-        BOOL senderHit = NO;
+        BOOL senderHit = NO, hasCid = NO, hasNum = NO;
         if (sender) {
             NSString *cid = [sender respondsToSelector:@selector(cnContactIdentifier)] ? sender.cnContactIdentifier : nil;
             NSString *num = [sender respondsToSelector:@selector(handle)] ? CHNormalizeNumber(sender.handle) : nil;
+            hasCid = cid.length > 0; hasNum = num.length > 0;
             senderHit = CHMatchNumbersOrId(cid, num);
         }
         if (callSection && CHHideMissed()) {
@@ -769,11 +771,24 @@ static BOOL CHShouldDropBulletin(id b) {
         }
         // Messages: one-to-one conversations only (a group chat stays visible, so
         // its notifications stay too). Never match on the message body.
-        BOOL group = [ctx respondsToSelector:@selector(recipientCount)] && ctx.recipientCount > 1;
-        if (!group && (senderHit || CHTitleIsHidden(req.title))) {
-            CHDiag(@"dropped message bulletin from hidden sender (title=%@)", req.title ?: @"(nil)");
+        // The chat id in threadID says it outright when present (";-;" one-to-one,
+        // ";+;" group); only fall back to the recipient count when it does not.
+        unsigned long long recipients = [ctx respondsToSelector:@selector(recipientCount)] ? ctx.recipientCount : 0;
+        NSString *tid = [req respondsToSelector:@selector(threadID)] ? req.threadID : nil;
+        BOOL tidOne   = [tid isKindOfClass:[NSString class]] && [tid rangeOfString:@";-;"].location != NSNotFound;
+        BOOL tidGroup = [tid isKindOfClass:[NSString class]] && [tid rangeOfString:@";+;"].location != NSNotFound;
+        BOOL group = tidGroup || (!tidOne && recipients > 1);
+        BOOL titleHit = CHTitleIsHidden(req.title);
+        const char *thread = tidOne ? "1:1" : (tidGroup ? "group" : (tid.length ? "other" : "none"));
+        if (!group && (senderHit || titleHit)) {
+            CHDiag(@"dropped message bulletin from hidden sender via %s (sender=%d title=%d thread=%s title=%@)",
+                   via, senderHit, titleHit, thread, req.title ?: @"(nil)");
             return YES;
         }
+        // Not dropped: record how it looked (no names, no text), so the log shows
+        // that Messages notifications do pass through here and what they carry.
+        CHDiag(@"message bulletin kept via %s (senderContext=%d contactId=%d handle=%d senderHidden=%d titleHidden=%d thread=%s recipients=%llu)",
+               via, sender != nil, hasCid, hasNum, senderHit, titleHit, thread, recipients);
     } @catch (__unused NSException *e) { CHDiag(@"EXCEPTION in bulletin filter (caught)"); }
     return NO;
 }
@@ -940,11 +955,11 @@ static void CHResetInCallServiceWhenIdle(void) {
 // Two entry points: requests from in-process data providers, and finished
 // bulletins from the UserNotifications path (which is how Messages posts).
 - (void)publishBulletinRequest:(BBBulletinRequest *)req destinations:(unsigned long long)dest {
-    if (CHShouldDropBulletin(req)) return;
+    if (CHShouldDropBulletin(req, "request")) return;
     %orig;
 }
 - (void)publishBulletin:(id)bulletin destinations:(unsigned long long)dest {
-    if (CHShouldDropBulletin(bulletin)) return;
+    if (CHShouldDropBulletin(bulletin, "bulletin")) return;
     %orig;
 }
 %end
@@ -1215,14 +1230,14 @@ static void CHResetInCallServiceWhenIdle(void) {
             CHReload();
             %init(MessagesGroup);
             int tm; notify_register_dispatch(kCHReloadNotify, &tm, dispatch_get_main_queue(), ^(int t){ CHReload(); CHMsgReportPublish(0, 0); });
-            CHDiag(@"CallHider v1.8.2 loaded in Messages (hidden contacts=%lu, hideMessages=%d, source=%d)",
+            CHDiag(@"CallHider v1.8.3 loaded in Messages (hidden contacts=%lu, hideMessages=%d, source=%d)",
                    (unsigned long)[gPrefs[kCHHiddenContacts] count], CHHideMessages(), gPrefsSource);
             CHMsgReportPublish(0, 0);
             return;
         }
         CHReload();
         if (!gIsSpringBoard) { gReport |= 1ULL; CHReportPublish(); }   // "loaded" bit for the report
-        CHDiag(@"CallHider v1.8.2 loaded in %@ (springboard=%d, missed=%ld)", gProc, gIsSpringBoard, (long)gMissedCount);
+        CHDiag(@"CallHider v1.8.3 loaded in %@ (springboard=%d, missed=%ld)", gProc, gIsSpringBoard, (long)gMissedCount);
 
         %init(_ungrouped);
         if (gIsSpringBoard) %init(SpringBoardGroup);
