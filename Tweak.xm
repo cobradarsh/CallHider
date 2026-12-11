@@ -129,6 +129,10 @@ extern void AudioServicesPlaySystemSoundWithVibration(SystemSoundID inSystemSoun
 @property (nonatomic, readonly, copy) NSString *cnContactIdentifier;
 @property (nonatomic, readonly, copy) NSString *handle;
 @property (nonatomic, readonly, copy) NSString *displayName;
+@property (nonatomic, readonly, copy) NSString *cnContactFullname;
+@property (nonatomic, readonly, copy) NSString *customDisplayName;
+@property (nonatomic, readonly, copy) NSString *customHandle;
+@property (nonatomic, readonly, copy) NSString *customIdentifier;
 @end
 @interface BBCommunicationContext : NSObject
 @property (nonatomic, readonly, copy) BBContact *sender;
@@ -151,6 +155,7 @@ extern void AudioServicesPlaySystemSoundWithVibration(SystemSoundID inSystemSoun
 @property (nonatomic, copy) NSString *message;
 @property (nonatomic, retain) BBCommunicationContext *communicationContext;
 @property (nonatomic, copy) NSString *threadID;
+@property (nonatomic, retain) NSDictionary *context;
 @end
 
 // CallHistory (the Phone app's Recents). callservicesd writes entries via
@@ -740,6 +745,21 @@ static BOOL CHTitleIsHidden(NSString *title) {
     return NO;
 }
 
+// A non-empty string, or nil.
+static NSString *CHNonEmpty(id v) { return ([v isKindOfClass:[NSString class]] && [(NSString *)v length]) ? v : nil; }
+
+// The normalized number when the whole string is a phone number ("+91 98...",
+// "tel:+1555..."), else nil. An email, a "chat123..." group id or a name is not.
+static NSString *CHPhoneOnly(id v) {
+    NSString *t = CHNonEmpty(v);
+    if (!t) return nil;
+    if ([t hasPrefix:@"tel:"]) t = [t substringFromIndex:4];
+    NSCharacterSet *bad = [[NSCharacterSet characterSetWithCharactersInString:@"0123456789+-(). "] invertedSet];
+    if (t.length == 0 || [t rangeOfCharacterFromSet:bad].location != NSNotFound) return nil;
+    NSString *n = CHNormalizeNumber(t);
+    return n.length >= 7 ? n : nil;
+}
+
 // Should this bulletin (BBBulletin or BBBulletinRequest) never reach the lock
 // screen / Notification Centre / banners?
 static BOOL CHShouldDropBulletin(id b, const char *via) {
@@ -755,11 +775,10 @@ static BOOL CHShouldDropBulletin(id b, const char *via) {
 
         BBCommunicationContext *ctx = [req respondsToSelector:@selector(communicationContext)] ? req.communicationContext : nil;
         BBContact *sender = [ctx respondsToSelector:@selector(sender)] ? ctx.sender : nil;
-        BOOL senderHit = NO, hasCid = NO, hasNum = NO;
+        BOOL senderHit = NO;
         if (sender) {
             NSString *cid = [sender respondsToSelector:@selector(cnContactIdentifier)] ? sender.cnContactIdentifier : nil;
             NSString *num = [sender respondsToSelector:@selector(handle)] ? CHNormalizeNumber(sender.handle) : nil;
-            hasCid = cid.length > 0; hasNum = num.length > 0;
             senderHit = CHMatchNumbersOrId(cid, num);
         }
         if (callSection && CHHideMissed()) {
@@ -771,24 +790,57 @@ static BOOL CHShouldDropBulletin(id b, const char *via) {
         }
         // Messages: one-to-one conversations only (a group chat stays visible, so
         // its notifications stay too). Never match on the message body.
-        // The chat id in threadID says it outright when present (";-;" one-to-one,
-        // ";+;" group); only fall back to the recipient count when it does not.
+        //
+        // On iOS 16.5 a Messages notification arrives with a sender record whose
+        // contact id and handle are EMPTY (seen on-device in 1.8.3), so look at every
+        // field the record has, and at the thread id, which for a one-to-one chat is
+        // the other person's number.
+        NSString *fCid = nil, *fHandle = nil, *fCHandle = nil, *fCIdent = nil, *fDisp = nil, *fFull = nil, *fCDisp = nil;
+        if (sender) {
+            if ([sender respondsToSelector:@selector(cnContactIdentifier)]) fCid     = CHNonEmpty(sender.cnContactIdentifier);
+            if ([sender respondsToSelector:@selector(handle)])              fHandle  = CHNonEmpty(sender.handle);
+            if ([sender respondsToSelector:@selector(customHandle)])        fCHandle = CHNonEmpty(sender.customHandle);
+            if ([sender respondsToSelector:@selector(customIdentifier)])    fCIdent  = CHNonEmpty(sender.customIdentifier);
+            if ([sender respondsToSelector:@selector(displayName)])         fDisp    = CHNonEmpty(sender.displayName);
+            if ([sender respondsToSelector:@selector(cnContactFullname)])   fFull    = CHNonEmpty(sender.cnContactFullname);
+            if ([sender respondsToSelector:@selector(customDisplayName)])   fCDisp   = CHNonEmpty(sender.customDisplayName);
+        }
         unsigned long long recipients = [ctx respondsToSelector:@selector(recipientCount)] ? ctx.recipientCount : 0;
-        NSString *tid = [req respondsToSelector:@selector(threadID)] ? req.threadID : nil;
-        BOOL tidOne   = [tid isKindOfClass:[NSString class]] && [tid rangeOfString:@";-;"].location != NSNotFound;
-        BOOL tidGroup = [tid isKindOfClass:[NSString class]] && [tid rangeOfString:@";+;"].location != NSNotFound;
-        BOOL group = tidGroup || (!tidOne && recipients > 1);
+        NSString *tid = [req respondsToSelector:@selector(threadID)] ? CHNonEmpty(req.threadID) : nil;
+        NSString *tidNum = CHPhoneOnly(tid);
+        BOOL tidOne   = tid && [tid rangeOfString:@";-;"].location != NSNotFound;
+        BOOL tidGroup = tid && ([tid rangeOfString:@";+;"].location != NSNotFound || [tid hasPrefix:@"chat"]);
+        const char *thread = !tid ? "none" : tidOne ? "1:1-guid" : tidGroup ? "group" : tidNum ? "phone"
+                           : ([tid rangeOfString:@"@"].location != NSNotFound ? "email" : "other");
+        BOOL group = tidGroup || (!tidOne && !tidNum && recipients > 1);
+
+        BOOL idHit = (fCid && CHMatchNumbersOrId(fCid, nil)) || (fCIdent && CHMatchNumbersOrId(fCIdent, nil));
+        BOOL numHit = NO;
+        for (NSString *v in @[ fHandle ?: @"", fCHandle ?: @"", fCIdent ?: @"" ]) {
+            NSString *n = CHPhoneOnly(v);
+            if (n && CHMatchNumbersOrId(nil, n)) { numHit = YES; break; }
+        }
+        BOOL threadHit = tidNum && CHMatchNumbersOrId(nil, tidNum);
+        BOOL nameHit = CHTitleIsHidden(fDisp) || CHTitleIsHidden(fFull) || CHTitleIsHidden(fCDisp);
         BOOL titleHit = CHTitleIsHidden(req.title);
-        const char *thread = tidOne ? "1:1" : (tidGroup ? "group" : (tid.length ? "other" : "none"));
-        if (!group && (senderHit || titleHit)) {
-            CHDiag(@"dropped message bulletin from hidden sender via %s (sender=%d title=%d thread=%s title=%@)",
-                   via, senderHit, titleHit, thread, req.title ?: @"(nil)");
+        senderHit = idHit || numHit || nameHit;
+
+        if (!group && (senderHit || threadHit || titleHit)) {
+            CHDiag(@"dropped message bulletin from hidden sender via %s (id=%d number=%d name=%d thread=%d title=%d threadKind=%s)",
+                   via, idHit, numHit, nameHit, threadHit, titleHit, thread);
             return YES;
         }
-        // Not dropped: record how it looked (no names, no text), so the log shows
-        // that Messages notifications do pass through here and what they carry.
-        CHDiag(@"message bulletin kept via %s (senderContext=%d contactId=%d handle=%d senderHidden=%d titleHidden=%d thread=%s recipients=%llu)",
-               via, sender != nil, hasCid, hasNum, senderHit, titleHit, thread, recipients);
+        // Not dropped: record which fields were present (never their values), so
+        // the log shows what a Messages notification carries on this device.
+        NSDictionary *cx = [req respondsToSelector:@selector(context)] ? req.context : nil;
+        NSString *keys = [cx isKindOfClass:[NSDictionary class]]
+            ? [[[cx allKeys] filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(id k, NSDictionary *bind) { return [k isKindOfClass:[NSString class]]; }]]
+                componentsJoinedByString:@","] : @"-";
+        if (keys.length > 160) keys = [[keys substringToIndex:160] stringByAppendingString:@"..."];
+        CHDiag(@"message bulletin kept via %s (sender=%d cid=%d handle=%d cHandle=%d/%d cIdent=%d/%d disp=%d full=%d cDisp=%d thread=%s recipients=%llu title=%d group=%d contextKeys=%@)",
+               via, sender != nil, fCid != nil, fHandle != nil, fCHandle != nil, CHPhoneOnly(fCHandle) != nil,
+               fCIdent != nil, CHPhoneOnly(fCIdent) != nil, fDisp != nil, fFull != nil, fCDisp != nil,
+               thread, recipients, CHNonEmpty(req.title) != nil, group, keys.length ? keys : @"-");
     } @catch (__unused NSException *e) { CHDiag(@"EXCEPTION in bulletin filter (caught)"); }
     return NO;
 }
@@ -1230,14 +1282,14 @@ static void CHResetInCallServiceWhenIdle(void) {
             CHReload();
             %init(MessagesGroup);
             int tm; notify_register_dispatch(kCHReloadNotify, &tm, dispatch_get_main_queue(), ^(int t){ CHReload(); CHMsgReportPublish(0, 0); });
-            CHDiag(@"CallHider v1.8.3 loaded in Messages (hidden contacts=%lu, hideMessages=%d, source=%d)",
+            CHDiag(@"CallHider v1.8.4 loaded in Messages (hidden contacts=%lu, hideMessages=%d, source=%d)",
                    (unsigned long)[gPrefs[kCHHiddenContacts] count], CHHideMessages(), gPrefsSource);
             CHMsgReportPublish(0, 0);
             return;
         }
         CHReload();
         if (!gIsSpringBoard) { gReport |= 1ULL; CHReportPublish(); }   // "loaded" bit for the report
-        CHDiag(@"CallHider v1.8.3 loaded in %@ (springboard=%d, missed=%ld)", gProc, gIsSpringBoard, (long)gMissedCount);
+        CHDiag(@"CallHider v1.8.4 loaded in %@ (springboard=%d, missed=%ld)", gProc, gIsSpringBoard, (long)gMissedCount);
 
         %init(_ungrouped);
         if (gIsSpringBoard) %init(SpringBoardGroup);
