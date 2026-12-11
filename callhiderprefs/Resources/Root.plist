@@ -120,7 +120,7 @@
         },
         {
             cell = PSLinkCell;
-            label = "Hidden call log";
+            label = "Hidden calls & messages";
             detail = CHCallLogController;
             isController = 1;
         },

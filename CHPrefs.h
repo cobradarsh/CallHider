@@ -36,6 +36,9 @@
 #define kCHLogNumber        @"number"
 #define kCHLogDate          @"date"
 #define kCHCallLogMax       200
+#define kCHLogKind          @"kind"             // @"message" for a hidden text; absent = a hidden call
+#define kCHLogPreview       @"preview"          // first line of a hidden text
+#define kCHLogAddress       @"address"          // number / email that opens the conversation
 
 // Hidden callers: array of dictionaries, each:
 //   { "id": <CNContact identifier>, "name": <display>, "numbers": [<normalized digit strings>] }

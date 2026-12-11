@@ -680,20 +680,59 @@ static BOOL CHRecentCallHidden(id rc) {
     } @catch (__unused NSException *e) { return NO; }
 }
 
-// Append a hidden call to the persisted log shown in Settings (capped).
+// Append one entry to the persisted log shown in Settings (capped). Calls and
+// hidden texts share the list; a text carries kind = "message".
+static void CHAppendLog(NSDictionary *entry) {
+    @synchronized ([NSUserDefaults class]) {
+        @try {
+            NSArray *cur = (__bridge_transfer NSArray *)CFPreferencesCopyValue((__bridge CFStringRef)kCHCallLog,
+                (__bridge CFStringRef)kCHAppID, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+            NSMutableArray *log = [cur isKindOfClass:[NSArray class]] ? [cur mutableCopy] : [NSMutableArray array];
+            [log addObject:entry];
+            while (log.count > kCHCallLogMax) [log removeObjectAtIndex:0];
+            CFPreferencesSetValue((__bridge CFStringRef)kCHCallLog, (__bridge CFArrayRef)log,
+                (__bridge CFStringRef)kCHAppID, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+            CFPreferencesAppSynchronize((__bridge CFStringRef)kCHAppID);
+        } @catch (__unused NSException *e) {}
+    }
+}
+
+// Append a hidden call to the log.
 static void CHRecordHiddenCall(NSString *name, NSString *number) {
+    CHAppendLog(@{ kCHLogName: name ?: @"", kCHLogNumber: number ?: @"",
+                   kCHLogDate: @([[NSDate date] timeIntervalSince1970]) });
+    CHDiag(@"logged hidden call %@ %@", name ?: @"", number ?: @"");
+}
+
+// A hidden text: log it (sender, time, first line, the address that opens the
+// conversation) and count it on the red icon, like a missed hidden call.
+// Messages posts each text twice (request, then bulletin); the second is
+// ignored. Never writes the text itself to the diagnostics log.
+static void CHRecordHiddenMessage(NSString *name, NSString *address, NSString *body) {
     @try {
-        NSArray *cur = (__bridge_transfer NSArray *)CFPreferencesCopyValue((__bridge CFStringRef)kCHCallLog,
-            (__bridge CFStringRef)kCHAppID, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-        NSMutableArray *log = [cur isKindOfClass:[NSArray class]] ? [cur mutableCopy] : [NSMutableArray array];
-        [log addObject:@{ kCHLogName: name ?: @"", kCHLogNumber: number ?: @"",
-                          kCHLogDate: @([[NSDate date] timeIntervalSince1970]) }];
-        while (log.count > kCHCallLogMax) [log removeObjectAtIndex:0];
-        CFPreferencesSetValue((__bridge CFStringRef)kCHCallLog, (__bridge CFArrayRef)log,
-            (__bridge CFStringRef)kCHAppID, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-        CFPreferencesAppSynchronize((__bridge CFStringRef)kCHAppID);
-        CHDiag(@"logged hidden call %@ %@", name ?: @"", number ?: @"");
-    } @catch (__unused NSException *e) {}
+        NSString *preview = @"";
+        if ([body isKindOfClass:[NSString class]] && body.length) {
+            NSString *first = [[body componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet] firstObject] ?: @"";
+            first = [first stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+            if (first.length > 140) first = [[first substringToIndex:139] stringByAppendingString:@"\u2026"];
+            preview = first;
+        }
+        NSString *key = [NSString stringWithFormat:@"%@|%@|%@", address ?: @"", name ?: @"", body ?: @""];
+        static NSString *lastKey = nil; static NSTimeInterval lastAt = 0;
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        @synchronized ([CHIndicatorWindow class]) {
+            if ([key isEqualToString:lastKey] && now - lastAt < 20) return;
+            lastKey = key; lastAt = now;
+        }
+        CHAppendLog(@{ kCHLogKind: @"message", kCHLogName: name ?: @"", kCHLogNumber: address ?: @"",
+                       kCHLogAddress: address ?: @"", kCHLogPreview: preview, kCHLogDate: @(now) });
+        dispatch_async(dispatch_get_main_queue(), ^{
+            gMissedCount++; CHPersistMissed();
+            CHDiag(@"logged hidden message (preview %lu chars, opens=%d) -> count=%ld",
+                   (unsigned long)preview.length, address.length > 0, (long)gMissedCount);
+            CHUpdateIcon(nil);
+        });
+    } @catch (__unused NSException *e) { CHDiag(@"EXCEPTION logging hidden message (caught)"); }
 }
 
 // Belt-and-suspenders for Recents: a few seconds after a hidden call ends,
@@ -744,6 +783,8 @@ static BOOL CHTitleIsHidden(NSString *title) {
     }
     return NO;
 }
+
+static void CHRecordHiddenMessage(NSString *name, NSString *address, NSString *body);
 
 // A non-empty string, or nil.
 static NSString *CHNonEmpty(id v) { return ([v isKindOfClass:[NSString class]] && [(NSString *)v length]) ? v : nil; }
@@ -828,6 +869,17 @@ static BOOL CHShouldDropBulletin(id b, const char *via) {
         if (!group && (senderHit || threadHit || titleHit)) {
             CHDiag(@"dropped message bulletin from hidden sender via %s (id=%d number=%d name=%d thread=%d title=%d threadKind=%s)",
                    via, idHit, numHit, nameHit, threadHit, titleHit, thread);
+            // Who and where, for the log entry and the "open conversation" tap.
+            NSString *who = CHNonEmpty(req.title) ?: fDisp ?: fFull ?: fCDisp;
+            NSString *addr = nil;
+            if (tidNum || (tid && [tid rangeOfString:@"@"].location != NSNotFound && !tidGroup)) addr = tid;
+            for (NSString *v in @[ fHandle ?: @"", fCHandle ?: @"", fCIdent ?: @"" ]) {
+                if (addr) break;
+                if (CHPhoneOnly(v) || ([v rangeOfString:@"@"].location != NSNotFound && ![v hasPrefix:@"chat"])) addr = v;
+            }
+            if ([addr hasPrefix:@"tel:"]) addr = [addr substringFromIndex:4];
+            if ([addr hasPrefix:@"mailto:"]) addr = [addr substringFromIndex:7];
+            CHRecordHiddenMessage(who ?: addr, addr, CHNonEmpty(req.message));
             return YES;
         }
         // Not dropped: record which fields were present (never their values), so
@@ -1282,14 +1334,14 @@ static void CHResetInCallServiceWhenIdle(void) {
             CHReload();
             %init(MessagesGroup);
             int tm; notify_register_dispatch(kCHReloadNotify, &tm, dispatch_get_main_queue(), ^(int t){ CHReload(); CHMsgReportPublish(0, 0); });
-            CHDiag(@"CallHider v1.8.4 loaded in Messages (hidden contacts=%lu, hideMessages=%d, source=%d)",
+            CHDiag(@"CallHider v1.8.5 loaded in Messages (hidden contacts=%lu, hideMessages=%d, source=%d)",
                    (unsigned long)[gPrefs[kCHHiddenContacts] count], CHHideMessages(), gPrefsSource);
             CHMsgReportPublish(0, 0);
             return;
         }
         CHReload();
         if (!gIsSpringBoard) { gReport |= 1ULL; CHReportPublish(); }   // "loaded" bit for the report
-        CHDiag(@"CallHider v1.8.4 loaded in %@ (springboard=%d, missed=%ld)", gProc, gIsSpringBoard, (long)gMissedCount);
+        CHDiag(@"CallHider v1.8.5 loaded in %@ (springboard=%d, missed=%ld)", gProc, gIsSpringBoard, (long)gMissedCount);
 
         %init(_ungrouped);
         if (gIsSpringBoard) %init(SpringBoardGroup);
