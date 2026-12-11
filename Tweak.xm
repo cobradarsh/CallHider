@@ -42,13 +42,24 @@
 - (void)setShouldSuppressRingtone:(BOOL)v;
 - (void)setRingtoneSuppressedRemotely:(BOOL)v;   // Continuity "silenced from another device"; reaches the ringtone server
 - (void)disconnectWithReason:(int)reason;
+@property (nonatomic) int disconnectedReason;
 @end
 @interface TUCallCenter : NSObject
 + (instancetype)sharedInstance;
 @property (nonatomic, readonly, copy) NSArray *currentCalls;
 - (void)answerCall:(TUCall *)call;
 - (void)disconnectCall:(TUCall *)call;
+- (void)disconnectCall:(TUCall *)call withReason:(int)reason;
 - (void)disconnectAllCalls;
+@end
+
+// callservicesd: every client's "end this call" (InCallService's Decline button,
+// SpringBoard's side-button decline, other tweaks) arrives here over XPC and is
+// carried out by -performDisconnectCall: (verified in the iOS 16.0 class dump).
+@interface CSDCallStateController : NSObject
+- (void)disconnectCallWithUniqueProxyIdentifier:(NSString *)identifier;
+- (void)performDisconnectCall:(id)call;
+- (void)performDisconnectAllCalls;
 @end
 
 // SpringBoard's handle on an app process, used to find InCallService's pid.
@@ -972,6 +983,52 @@ static id CHFilterConversations(id list) {
     } @catch (__unused NSException *e) { return list; }
 }
 
+#pragma mark - Never decline a hidden call
+
+// A hidden call must ring out on the caller's side. Declining it locally makes
+// the network play a BUSY tone (no voicemail), which is exactly what callers
+// reported. So a hidden, incoming, still-RINGING call is never ended from this
+// phone. Hang-ups by the caller and the network's no-answer timeout do not come
+// through these paths and still end the call normally; so does the green icon's
+// hang-up, which only happens after the call was answered (not ringing).
+static BOOL CHIsHiddenRingingIncoming(id call) {
+    @try {
+        if (!CHEnabled() || !call) return NO;
+        if (![call respondsToSelector:@selector(isIncoming)] || ![(TUCall *)call isIncoming]) return NO;
+        if (![call respondsToSelector:@selector(callStatus)] || [(TUCall *)call callStatus] != 4) return NO;
+        return CHObjHidden(call);
+    } @catch (__unused NSException *e) { return NO; }
+}
+
+// callservicesd -> SpringBoard: "I refused to end a hidden ringing call".
+// State word: bits 0..15 = how many so far, 16..23 = call status,
+// 24..55 = pid of the process that asked, 56..63 = 1 single call / 2 all calls.
+#define kCHDeclineNotify "com.cobradarsh.callhider/declineblocked"
+static pid_t gLastDisconnectPid = 0;
+static void CHReportDeclineBlocked(int status, int kind) {
+    static int token = -1; static uint64_t count = 0;
+    count++;
+    if (token == -1 && notify_register_check(kCHDeclineNotify, &token) != NOTIFY_STATUS_OK) return;
+    uint64_t st = (count & 0xffffULL) | ((uint64_t)(status & 0xff) << 16)
+                | ((uint64_t)(uint32_t)gLastDisconnectPid << 24) | ((uint64_t)(kind & 0xff) << 56);
+    notify_set_state(token, st);
+    notify_post(kCHDeclineNotify);
+}
+
+// A few caller frames, so the log shows WHAT in SpringBoard tried to decline.
+static NSString *CHCallerFrames(void) {
+    @try {
+        NSArray *f = [NSThread callStackSymbols];
+        NSMutableArray *out = [NSMutableArray array];
+        for (NSUInteger i = 2; i < f.count && out.count < 5; i++) {
+            NSString *l = [f[i] stringByReplacingOccurrencesOfString:@"  " withString:@" "];
+            while ([l rangeOfString:@"  "].location != NSNotFound) l = [l stringByReplacingOccurrencesOfString:@"  " withString:@" "];
+            [out addObject:(l.length > 90 ? [l substringToIndex:90] : l)];
+        }
+        return [out componentsJoinedByString:@" | "];
+    } @catch (__unused NSException *e) { return @"?"; }
+}
+
 #pragma mark - Hooks
 
 // The answer to a presentation request we swallow. It has to be an error, not
@@ -1135,7 +1192,63 @@ static void CHResetInCallServiceWhenIdle(void) {
 }
 %end
 
+// SpringBoard's own decline paths (e.g. pressing the side button twice while a
+// hidden call rings with nothing on screen). Blocked here too so the log can
+// say which code asked.
+%hook TUCallCenter
+- (void)disconnectCall:(TUCall *)call {
+    if (CHIsHiddenRingingIncoming(call)) {
+        CHDiag(@"BLOCKED decline of a hidden ringing call in SpringBoard (disconnectCall:) from: %@", CHCallerFrames());
+        return;
+    }
+    %orig;
+}
+- (void)disconnectCall:(TUCall *)call withReason:(int)reason {
+    if (CHIsHiddenRingingIncoming(call)) {
+        CHDiag(@"BLOCKED decline of a hidden ringing call in SpringBoard (reason=%d) from: %@", reason, CHCallerFrames());
+        return;
+    }
+    %orig;
+}
+%end
+
+%hook TUCall
+- (void)disconnectWithReason:(int)reason {
+    if (CHIsHiddenRingingIncoming(self)) {
+        CHDiag(@"BLOCKED decline of a hidden ringing call in SpringBoard (TUCall reason=%d) from: %@", reason, CHCallerFrames());
+        return;
+    }
+    %orig;
+}
+%end
+
 %end // SpringBoardGroup
+
+// callservicesd: the one place every decline is carried out, whichever app or
+// tweak asked. Only initialised where the class exists.
+%group CSDGroup
+%hook CSDCallStateController
+- (void)disconnectCallWithUniqueProxyIdentifier:(NSString *)identifier {
+    @try { gLastDisconnectPid = [NSXPCConnection currentConnection].processIdentifier; } @catch (__unused NSException *e) { gLastDisconnectPid = 0; }
+    %orig;
+}
+- (void)performDisconnectCall:(id)call {
+    if (CHIsHiddenRingingIncoming(call)) {
+        int st = [call respondsToSelector:@selector(callStatus)] ? [(TUCall *)call callStatus] : -1;
+        NSLog(@"[CallHider] refused to end a hidden ringing call (requested by pid %d)", gLastDisconnectPid);
+        CHReportDeclineBlocked(st, 1);
+        gLastDisconnectPid = 0;
+        return;                              // keep it ringing; the caller never hears busy
+    }
+    gLastDisconnectPid = 0;
+    %orig;
+}
+- (void)performDisconnectAllCalls {
+    if (gHiddenRinging) CHReportDeclineBlocked(4, 2);   // observed only: this also ends the caller's other calls
+    %orig;
+}
+%end
+%end
 
 // Block system sounds / simple vibration while a hidden call rings — in EVERY
 // process we load into (callservicesd is where the ring is produced). Scoped to
@@ -1211,8 +1324,10 @@ static void CHResetInCallServiceWhenIdle(void) {
         // A call we flagged stays "tracked" even after it is answered (and thus
         // revealed / no longer "hidden"), so its disconnect still cleans up.
         BOOL tracked = (uuid && gHiddenCallUUID && [uuid isEqualToString:gHiddenCallUUID]);
-        CHDiag(@"status=%d incoming=1 handle=%@ -> hidden=%d tracked=%d", st,
-               ([self.handle respondsToSelector:@selector(value)]?self.handle.value:@"(nil)") ?: @"(nil)", hidden, tracked);
+        int endReason = (st == 5 || st == 6) && [self respondsToSelector:@selector(disconnectedReason)] ? self.disconnectedReason : -1;
+        CHDiag(@"status=%d incoming=1 handle=%@ -> hidden=%d tracked=%d%@", st,
+               ([self.handle respondsToSelector:@selector(value)]?self.handle.value:@"(nil)") ?: @"(nil)", hidden, tracked,
+               endReason >= 0 ? [NSString stringWithFormat:@" endReason=%d", endReason] : @"");
         if (!gIsSpringBoard) {                    // tell SpringBoard what this process saw
             gReport = (gReport & ~(3ULL << 24)) | (hidden ? (1ULL << 24) : 0);
             CHReportPublish();
@@ -1334,17 +1449,21 @@ static void CHResetInCallServiceWhenIdle(void) {
             CHReload();
             %init(MessagesGroup);
             int tm; notify_register_dispatch(kCHReloadNotify, &tm, dispatch_get_main_queue(), ^(int t){ CHReload(); CHMsgReportPublish(0, 0); });
-            CHDiag(@"CallHider v1.8.5 loaded in Messages (hidden contacts=%lu, hideMessages=%d, source=%d)",
+            CHDiag(@"CallHider v1.8.6 loaded in Messages (hidden contacts=%lu, hideMessages=%d, source=%d)",
                    (unsigned long)[gPrefs[kCHHiddenContacts] count], CHHideMessages(), gPrefsSource);
             CHMsgReportPublish(0, 0);
             return;
         }
         CHReload();
         if (!gIsSpringBoard) { gReport |= 1ULL; CHReportPublish(); }   // "loaded" bit for the report
-        CHDiag(@"CallHider v1.8.5 loaded in %@ (springboard=%d, missed=%ld)", gProc, gIsSpringBoard, (long)gMissedCount);
+        CHDiag(@"CallHider v1.8.6 loaded in %@ (springboard=%d, missed=%ld)", gProc, gIsSpringBoard, (long)gMissedCount);
 
         %init(_ungrouped);
         if (gIsSpringBoard) %init(SpringBoardGroup);
+        if (!gIsSpringBoard && objc_getClass("CSDCallStateController")) {
+            %init(CSDGroup);
+            NSLog(@"[CallHider] decline guard installed in %@", gProc);
+        }
         // Vibration levers go wherever the ring can be produced (callservicesd first).
         if (objc_getClass("TLVibrationManager")) { %init(ToneGroup); CHDiag(@"ToneLibrary vibration hooks installed"); }
         else CHDiag(@"ToneLibrary not loaded here; vibration-manager hooks skipped");
@@ -1356,6 +1475,19 @@ static void CHResetInCallServiceWhenIdle(void) {
 
         int t1; notify_register_dispatch(kCHReloadNotify, &t1, dispatch_get_main_queue(), ^(int t){ CHReload(); CHUpdateIcon(nil); });
         if (gIsSpringBoard) {
+            // log what callservicesd refused (it cannot write the log itself)
+            int td; notify_register_dispatch(kCHDeclineNotify, &td, dispatch_get_main_queue(), ^(int t){
+                uint64_t st = 0; notify_get_state(t, &st);
+                pid_t pid = (pid_t)((st >> 24) & 0xffffffffULL);
+                NSString *who = pid <= 0 ? @"unknown" : pid == getpid() ? @"SpringBoard"
+                              : pid == CHInCallServicePID() ? @"InCallService (Phone call screen)"
+                              : [NSString stringWithFormat:@"pid %d", pid];
+                if (((st >> 56) & 0xff) == 2)
+                    CHDiag(@"callservicesd: 'end all calls' requested while a hidden call rang (by %@)", who);
+                else
+                    CHDiag(@"callservicesd BLOCKED a decline of a hidden ringing call (#%llu, status=%llu) requested by %@ -> caller keeps hearing it ring",
+                           st & 0xffffULL, (st >> 16) & 0xffULL, who);
+            });
             // log what the Messages app reports (it cannot write the log itself)
             int tr; notify_register_dispatch(kCHMsgReportNotify, &tr, dispatch_get_main_queue(), ^(int t){
                 uint64_t st = 0; notify_get_state(t, &st);
